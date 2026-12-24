@@ -130,7 +130,7 @@ def process_transaction(
     holdings.update(base_holding)
     holdings.update(quote_holding)
 
-    return gain
+    return gain, trx
 
 
 def process_transactions(
@@ -157,6 +157,7 @@ def process_transactions(
         (holdings, capgains) - The updated holdings and capital gains list
     """
     gains = []
+    processed_transactions = []
 
     if len(transactions) == 0:
         return holdings, gains
@@ -185,13 +186,14 @@ def process_transactions(
 
     # Process each transaction
     for trx in transactions:
-        result = process_transaction(
+        gain, processed_trx = process_transaction(
             trx, holdings=holdings, exchange=exchange, reporting_currency=reporting_currency
         )
-        if result is not None:
-            gains.append(result)
+        processed_transactions.append(processed_trx)
+        if gain is not None:
+            gains.append(gain)
 
-    return holdings, gains
+    return holdings, gains, processed_transactions
 
 
 def load_transactions(file_path) -> Tuple[List[Transaction], pd.DataFrame]:

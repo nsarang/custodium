@@ -1,0 +1,5 @@
+date,description,base_currency,quote_currency,quantity,price,fees,note
+2023-01-15,Buy AAPL shares,AAPL,USD,10,150.25,9.95,Initial purchase
+2023-03-10,Buy MSFT shares,MSFT,USD,15,280.45,9.95,Portfolio diversification
+2023-06-30,Sell AAPL shares,AAPL,USD,-5,175.50,9.95,Partial profit taking
+2023-08-15,Convert USD to CAD,CAD,USD,1000,0.73,5.00,Currency repatriation
