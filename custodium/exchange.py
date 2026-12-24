@@ -46,9 +46,9 @@ class BankofCanadaRates:
         rates = pd.read_csv(io.StringIO(rates_str), dtype=str).sort_values("date").set_index("date")
         rates.index = pd.to_datetime(rates.index)
         all_days = pd.date_range(rates.index.min(), rates.index.max(), freq="D")
-        rates = rates.reindex(all_days).infer_objects(copy=False).ffill().bfill()
-        rates = rates.loc[:, rates.notna().all(axis=0)]
-        rates = rates.map(lambda x: Decimal(x.replace(",", "")) if x else Decimal("0"))
+        rates = rates.reindex(all_days).infer_objects(copy=False).ffill()
+        rates = rates.loc[:, rates.notna().any(axis=0)]
+        rates = rates.map(lambda x: Decimal(x.replace(",", "")) if pd.notna(x) and x else None)
         self.rates = rates
 
     def get_rate(self, base_currency, quote_currency, date):
@@ -78,11 +78,14 @@ class BankofCanadaRates:
             return base_cad / quote_cad
         if base_currency == "CAD":
             return Decimal("1")
-        ts = pd.Timestamp(date)
-        lookup_date = self.rates.index.asof(ts)
+        col = f"FX{base_currency}CAD"
+        valid_series = self.rates[col].dropna()
+        lookup_date = valid_series.index.asof(pd.Timestamp(date))
         if pd.isna(lookup_date):
-            raise ValueError(f"No exchange rate available on or before {date}")
-        return self.rates.loc[lookup_date, f"FX{base_currency}CAD"]
+            raise ValueError(
+                f"No exchange rate available for {base_currency}/{quote_currency} on or before {date}"
+            )
+        return valid_series.loc[lookup_date]
 
     @cached_property
     def currencies(self):

@@ -25,6 +25,8 @@ from sortedcontainers import SortedDict
 
 from custodium.utils import isclose
 
+ZERO_TOLERANCE = Decimal("1e-12")
+
 
 @dataclass
 class Transaction:
@@ -190,7 +192,7 @@ class Asset:
                 f"required {quantity}, available {self.quantity}"
             )
         self.quantity -= quantity
-        if isclose(self.quantity, Decimal("0")):
+        if isclose(self.quantity, Decimal("0"), abs_tol=ZERO_TOLERANCE):
             self.quantity = Decimal("0")
         self.date = date
 
@@ -319,5 +321,5 @@ class Holdings:
         asset : Asset
             The asset record to validate.
         """
-        if asset.quantity < 0 and not isclose(asset.quantity, 0):
+        if asset.quantity < 0 and not isclose(asset.quantity, Decimal("0"), abs_tol=ZERO_TOLERANCE):
             raise ValueError(f"Quantity cannot be negative. Asset: {asset}")

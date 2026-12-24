@@ -47,7 +47,7 @@ def calculate_yearly_gains(capgains, fx_exemption: bool = True):
 
     yearly_gains = []
     for year in years:
-        yearly = df_capgains.query(f"'{year}-01-01' <= Date <= '{year}-12-31'")
+        yearly = df_capgains[df_capgains["Date"].dt.year == year]
         if not yearly.empty:
             if not has_fx_flag:
                 yearly_sum = yearly.drop(columns="Date").sum().to_dict()

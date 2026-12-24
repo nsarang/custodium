@@ -14,6 +14,139 @@ from custodium.portfolio import Asset, Holdings, Transaction
 FALLBACK_CURRENCIES = frozenset({"CAD", "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD"})
 
 
+class SuperficialLossTracker:
+    """
+    Tracks 61-day superficial loss windows (ITA s. 54, s. 40(2)(g)(i), s. 53(1)(f))
+    across a chronological transaction list without double-counting replacement shares
+    or mutating pre-window holdings before a future repurchase occurs.
+    """
+
+    def __init__(self, transactions: List[Transaction]) -> None:
+        self.transactions = transactions
+        self.dates = [dt.date.fromisoformat(t.date[:10]) for t in transactions]
+        self.remaining_acq_qty: Dict[int, Decimal] = {
+            i: t.quantity for i, t in enumerate(transactions) if t.quantity > 0
+        }
+        self.deferred_acb: Dict[int, Decimal] = {}
+
+    def apply_deferred_acb(self, idx: int, trx: Transaction, holdings: Holdings) -> None:
+        """Apply any denied superficial loss queued for acquisition `idx`."""
+        denied = self.deferred_acb.pop(idx, Decimal("0"))
+        if denied <= 0:
+            return
+        holding = holdings.get(trx.base_currency, trx.date)
+        if holding is not None and holding.quantity > 0:
+            holding.add_cost_base(denied)
+            holdings.update(holding)
+
+    def process_loss(self, idx: int, trx: Transaction, gain: dict, holdings: Holdings) -> None:
+        """Deny the superficial portion of a loss and attribute it to substituted acquisitions."""
+        asset = gain["Asset"]
+        sale_date = self.dates[idx]
+        window_start = sale_date - dt.timedelta(days=30)
+        window_end = sale_date + dt.timedelta(days=30)
+
+        current_holding = holdings.get(asset, trx.date)
+        pre_capacity = current_holding.quantity if current_holding is not None else Decimal("0")
+
+        pre_acqs = [
+            i
+            for i in range(idx)
+            if self.transactions[i].base_currency == asset
+            and self.remaining_acq_qty.get(i, Decimal("0")) > 0
+            and self.dates[i] >= window_start
+        ]
+        post_acqs = [
+            i
+            for i in range(idx + 1, len(self.transactions))
+            if self.transactions[i].base_currency == asset
+            and self.remaining_acq_qty.get(i, Decimal("0")) > 0
+            and self.dates[i] <= window_end
+        ]
+
+        usable_pre = min(
+            sum((self.remaining_acq_qty[i] for i in pre_acqs), Decimal("0")), pre_capacity
+        )
+        usable_post = sum((self.remaining_acq_qty[i] for i in post_acqs), Decimal("0"))
+        available_acquired = usable_pre + usable_post
+        if available_acquired <= 0:
+            return
+
+        ending_balance = self._ending_balance(idx, asset, window_end, current_holding)
+        if ending_balance <= 0:
+            return
+
+        qty_sold = gain["Quantity"]
+        affected = min(qty_sold, available_acquired, ending_balance)
+        denied_loss = abs(gain["Capital Gain"]) * affected / qty_sold
+        gain["Superficial Loss"] = denied_loss
+        gain["Capital Gain"] += denied_loss
+
+        self._allocate_denied_loss(
+            pre_acqs=pre_acqs,
+            post_acqs=post_acqs,
+            pre_capacity=pre_capacity,
+            affected=affected,
+            denied_loss=denied_loss,
+            current_holding=current_holding,
+            holdings=holdings,
+        )
+
+    def _ending_balance(
+        self,
+        sale_idx: int,
+        asset: str,
+        window_end: dt.date,
+        current_holding: Optional[Asset],
+    ) -> Decimal:
+        balance = current_holding.quantity if current_holding is not None else Decimal("0")
+        for j in range(sale_idx + 1, len(self.transactions)):
+            if self.dates[j] > window_end:
+                break
+            if self.transactions[j].base_currency == asset:
+                balance += self.transactions[j].quantity
+        return balance
+
+    def _allocate_denied_loss(
+        self,
+        *,
+        pre_acqs: List[int],
+        post_acqs: List[int],
+        pre_capacity: Decimal,
+        affected: Decimal,
+        denied_loss: Decimal,
+        current_holding: Optional[Asset],
+        holdings: Holdings,
+    ) -> None:
+        to_allocate = affected
+        pre_remaining = pre_capacity
+        immediate_acb = Decimal("0")
+
+        for acq_idx in pre_acqs:
+            if to_allocate <= 0 or pre_remaining <= 0:
+                break
+            take = min(self.remaining_acq_qty[acq_idx], to_allocate, pre_remaining)
+            self.remaining_acq_qty[acq_idx] -= take
+            to_allocate -= take
+            pre_remaining -= take
+            immediate_acb += denied_loss * take / affected
+
+        if immediate_acb > 0 and current_holding is not None:
+            current_holding.add_cost_base(immediate_acb)
+            holdings.update(current_holding)
+
+        for acq_idx in post_acqs:
+            if to_allocate <= 0:
+                break
+            take = min(self.remaining_acq_qty[acq_idx], to_allocate)
+            self.remaining_acq_qty[acq_idx] -= take
+            to_allocate -= take
+            share_of_loss = denied_loss * take / affected
+            self.deferred_acb[acq_idx] = (
+                self.deferred_acb.get(acq_idx, Decimal("0")) + share_of_loss
+            )
+
+
 class TransactionProcessor:
     """
     Processes investment transactions chronologically, updating holdings and
@@ -37,7 +170,7 @@ class TransactionProcessor:
         """Process a single transaction and return `(gain_record_or_None, trx)`."""
         rate = self._resolve_rate(trx)
 
-        if "Vest" in trx.description and trx.quantity > 0:
+        if "vest" in trx.description.lower() and trx.quantity > 0:
             self._process_vest(trx, rate)
             return None, trx
 
@@ -60,23 +193,17 @@ class TransactionProcessor:
 
         ordered = sorted(transactions, key=lambda x: x.date)
         self._ensure_reporting_currency_holding(ordered[0].date)
-
-        pending_superficial_loss: Dict[str, Decimal] = {}
+        tracker = SuperficialLossTracker(ordered) if self.apply_superficial_loss else None
 
         for idx, trx in enumerate(ordered):
             gain, processed_trx = self.process_one(trx)
             processed.append(processed_trx)
 
-            if trx.quantity > 0:
-                self._apply_pending_superficial_loss(trx, pending_superficial_loss)
-
-            if (
-                self.apply_superficial_loss
-                and gain is not None
-                and not gain["Is FX"]
-                and gain["Capital Gain"] < 0
-            ):
-                self._apply_superficial_loss(idx, trx, gain, ordered, pending_superficial_loss)
+            if tracker is not None:
+                if trx.quantity > 0:
+                    tracker.apply_deferred_acb(idx, trx, self.holdings)
+                if gain is not None and not gain["Is FX"] and gain["Capital Gain"] < 0:
+                    tracker.process_loss(idx, trx, gain, self.holdings)
 
             if gain is not None:
                 gains.append(gain)
@@ -94,19 +221,25 @@ class TransactionProcessor:
         return symbol in FALLBACK_CURRENCIES
 
     def _resolve_rate(self, trx: Transaction) -> Decimal:
-        if trx.quote_to_reporting_rate is None:
-            if trx.quote_currency == self.reporting_currency:
-                trx.quote_to_reporting_rate = Decimal("1")
-            else:
-                try:
-                    trx.quote_to_reporting_rate = self.exchange.get_rate(
-                        trx.quote_currency, self.reporting_currency, trx.date
-                    )
-                except Exception as e:
-                    raise ValueError(
-                        f"Error getting rate for {trx.date} "
-                        f"{trx.quote_currency} to {self.reporting_currency}: {e!s}"
-                    )
+        if trx.quote_currency == self.reporting_currency:
+            if trx.quote_to_reporting_rate is not None and trx.quote_to_reporting_rate != Decimal(
+                "1"
+            ):
+                raise ValueError(
+                    f"quote_to_reporting_rate must be 1 when quote_currency is "
+                    f"{self.reporting_currency}, got {trx.quote_to_reporting_rate}"
+                )
+            trx.quote_to_reporting_rate = Decimal("1")
+        elif trx.quote_to_reporting_rate is None:
+            try:
+                trx.quote_to_reporting_rate = self.exchange.get_rate(
+                    trx.quote_currency, self.reporting_currency, trx.date
+                )
+            except Exception as e:
+                raise ValueError(
+                    f"Error getting rate for {trx.date} "
+                    f"{trx.quote_currency} to {self.reporting_currency}: {e!s}"
+                )
         return trx.quote_to_reporting_rate
 
     def _ensure_reporting_currency_holding(self, min_date: str) -> None:
@@ -191,12 +324,15 @@ class TransactionProcessor:
         base_acb = base_holding.acb
         base_holding.dispose(qty_sold, date=trx.date)
 
-        gross_proceeds = gross_quote * rate
-        outlays = trx.fees * rate
-        net_proceeds = gross_proceeds - outlays
-
         gain = None
-        if trx.base_currency != self.reporting_currency:
+        if trx.base_currency == self.reporting_currency:
+            # Selling reporting currency directly for foreign currency (e.g. CAD -> USD):
+            # the actual CAD consideration spent is qty_sold, not net_quote_received * spot_rate.
+            cost_of_acquired = qty_sold
+        else:
+            gross_proceeds = gross_quote * rate
+            outlays = trx.fees * rate
+            cost_of_acquired = gross_proceeds - outlays
             gain = self._build_gain(
                 date=trx.date,
                 asset=trx.base_currency,
@@ -208,7 +344,7 @@ class TransactionProcessor:
 
         quote_holding.acquire(
             net_quote_received,
-            net_proceeds,
+            cost_of_acquired,
             date=trx.date,
             update_acb=trx.quote_currency != self.reporting_currency,
         )
@@ -216,64 +352,6 @@ class TransactionProcessor:
         self.holdings.update(base_holding)
         self.holdings.update(quote_holding)
         return gain
-
-    def _apply_pending_superficial_loss(
-        self, trx: Transaction, pending: Dict[str, Decimal]
-    ) -> None:
-        if trx.base_currency not in pending:
-            return
-        deferred_loss = pending.pop(trx.base_currency)
-        holding = self.holdings.get(trx.base_currency, trx.date)
-        if holding is not None and holding.quantity > 0:
-            holding.add_cost_base(deferred_loss)
-            self.holdings.update(holding)
-
-    def _apply_superficial_loss(
-        self,
-        idx: int,
-        trx: Transaction,
-        gain: dict,
-        transactions: List[Transaction],
-        pending: Dict[str, Decimal],
-    ) -> None:
-        asset = gain["Asset"]
-        sale_date = dt.date.fromisoformat(trx.date)
-        window_start = sale_date - dt.timedelta(days=30)
-        window_end = sale_date + dt.timedelta(days=30)
-
-        acquired_in_window = sum(
-            (
-                t.quantity
-                for t in transactions
-                if t.base_currency == asset
-                and t.quantity > 0
-                and window_start <= dt.date.fromisoformat(t.date) <= window_end
-            ),
-            Decimal("0"),
-        )
-
-        current_holding = self.holdings.get(asset, trx.date)
-        ending_balance = current_holding.quantity if current_holding is not None else Decimal("0")
-        for later_trx in transactions[idx + 1 :]:
-            if dt.date.fromisoformat(later_trx.date) > window_end:
-                break
-            if later_trx.base_currency == asset:
-                ending_balance += later_trx.quantity
-
-        if acquired_in_window <= 0 or ending_balance <= 0:
-            return
-
-        qty_sold = gain["Quantity"]
-        affected = min(qty_sold, acquired_in_window, ending_balance)
-        denied_loss = abs(gain["Capital Gain"]) * affected / qty_sold
-        gain["Superficial Loss"] = denied_loss
-        gain["Capital Gain"] += denied_loss
-
-        if current_holding is not None and current_holding.quantity > 0:
-            current_holding.add_cost_base(denied_loss)
-            self.holdings.update(current_holding)
-        else:
-            pending[asset] = pending.get(asset, Decimal("0")) + denied_loss
 
 
 def process_transaction(
@@ -324,17 +402,21 @@ def process_transactions(
 def load_transactions(file_path) -> Tuple[List[Transaction], pd.DataFrame]:
     """Load transactions from a CSV file into a list of `Transaction` objects and a DataFrame."""
     decimal_columns = ["quantity", "price", "fees"]
-    trxs_log = pd.read_csv(file_path, dtype=str)
+    trxs_log = pd.read_csv(file_path, dtype=str, keep_default_na=False)
     trxs_log.columns = [col.lower().replace(" ", "_") for col in trxs_log.columns]
+    trxs_log = trxs_log[trxs_log.apply(lambda r: any(str(v).strip() != "" for v in r), axis=1)]
     trxs_log.index.name = "id"
-    trxs_log = trxs_log.sort_values(["date", "id"]).fillna(
-        {"description": "", "fees": 0, "note": ""}
-    )
+    trxs_log = trxs_log.sort_values(["date", "id"])
+
     for col in decimal_columns:
         trxs_log[col] = trxs_log[col].apply(
-            lambda x: Decimal(x.replace(",", "")) if x else Decimal(0)
+            lambda x: Decimal(x.replace(",", "").strip()) if str(x).strip() else Decimal("0")
         )
 
-    assert trxs_log.isnull().sum().sum() == 0, "Missing values found."
+    if "quote_to_reporting_rate" in trxs_log.columns:
+        trxs_log["quote_to_reporting_rate"] = trxs_log["quote_to_reporting_rate"].apply(
+            lambda x: Decimal(x.replace(",", "").strip()) if str(x).strip() else None
+        )
+
     trxs = trxs_log.apply(lambda r: Transaction(**r), axis=1).tolist()
     return trxs, trxs_log
