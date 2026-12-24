@@ -88,11 +88,18 @@ class Transaction:
         Adjusts the transaction to reflect fees in the price, returning a modified
         copy of the transaction.
 
+        Raises
+        ------
+        ValueError
+            If quantity is zero.
+
         Returns
         -------
         Transaction
             A new Transaction instance with adjusted price and zero fees.
         """
+        if self.quantity == 0:
+            raise ValueError("Cannot compute effective price when quantity is zero")
         instance = copy.deepcopy(self)
         instance.price = self.cost / self.quantity
         instance.fees = Decimal("0")
@@ -101,31 +108,30 @@ class Transaction:
     def flip(self) -> "Transaction":
         """
         Flips the transaction, swapping the roles of the base and quote currencies,
-        inverting the quantity according to the price, adjusting the price to
-        represent the inverse of the original transaction rate, and recalculating fees
-        based on the new price. This method is useful for converting a buy action into
-        its equivalent sell action, or vice versa, from the perspective of currency exchange.
+        inverting the quantity according to the total cost (including fees), adjusting
+        the price to represent the inverse of the original transaction rate, and
+        recalculating fees in the new quote currency.
 
         Raises
         ------
         ValueError
-            If the quote to reporting rate is not set prior to flipping.
+            If the quote to reporting rate is not set or price is zero.
 
         Returns
         -------
         Transaction
-            A new Transaction instance representing the flipped transaction,
-            with inverted base and quote currencies, quantity, and appropriately
-            adjusted price and fees.
+            A new Transaction instance representing the flipped transaction.
         """
         if self.quote_to_reporting_rate is None:
             raise ValueError("quote to reporting rate is not set")
+        if self.price == 0:
+            raise ValueError("Cannot flip transaction when price is zero")
         return Transaction(
             date=self.date,
             description=self.description,
             base_currency=self.quote_currency,
             quote_currency=self.base_currency,
-            quantity=-(self.quantity * self.price),
+            quantity=-self.cost,
             price=Decimal("1") / self.price,
             fees=self.fees / self.price,
             quote_to_reporting_rate=self.quote_to_reporting_rate * self.price,
@@ -156,6 +162,42 @@ class Asset:
     asset: str
     quantity: Decimal = Decimal("0")
     acb: Decimal = Decimal("0")
+
+    def acquire(
+        self,
+        quantity: Decimal,
+        total_cost: Decimal,
+        date: str,
+        update_acb: bool = True,
+    ) -> None:
+        """Add acquired units and update weighted-average per-unit ACB."""
+        if quantity < 0:
+            raise ValueError(f"Acquired quantity cannot be negative: {quantity}")
+        if quantity > 0:
+            new_quantity = self.quantity + quantity
+            if update_acb:
+                self.acb = (self.quantity * self.acb + total_cost) / new_quantity
+            self.quantity = new_quantity
+        self.date = date
+
+    def dispose(self, quantity: Decimal, date: str) -> None:
+        """Deduct disposed units, validating sufficient balance and clearing rounding dust."""
+        if quantity < 0:
+            raise ValueError(f"Disposed quantity cannot be negative: {quantity}")
+        if self.quantity < quantity and not isclose(self.quantity, quantity):
+            raise ValueError(
+                f"Insufficient funds for {self.asset} on {date}: "
+                f"required {quantity}, available {self.quantity}"
+            )
+        self.quantity -= quantity
+        if isclose(self.quantity, Decimal("0")):
+            self.quantity = Decimal("0")
+        self.date = date
+
+    def add_cost_base(self, amount: Decimal) -> None:
+        """Adjust total cost base (e.g., adding a denied superficial loss) across held units."""
+        if self.quantity > 0:
+            self.acb = (self.quantity * self.acb + amount) / self.quantity
 
 
 class Holdings:
@@ -217,6 +259,7 @@ class Holdings:
         Holdings
             Self reference for method chaining.
         """
+        self._validate_asset(asset)
         key = self._key(asset)
         if key in self.historical.keys() and not overwrite:
             raise ValueError("Asset already exists")

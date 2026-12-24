@@ -24,8 +24,8 @@ class TestTransaction:
         assert trx.cost == Decimal("10") * Decimal("150.25") + Decimal("9.95")
 
     def test_transaction_flip(self):
-        """Test the transaction flip method."""
-        trx = Transaction(
+        """Test the transaction flip method preserves economic amounts with fees."""
+        sell_trx = Transaction(
             date="2023-01-15",
             description="Sell AAPL",
             base_currency="AAPL",
@@ -36,12 +36,52 @@ class TestTransaction:
             quote_to_reporting_rate=Decimal("1.25"),
         )
 
-        flipped = trx.flip()
+        flipped = sell_trx.flip()
         assert flipped.base_currency == "USD"
         assert flipped.quote_currency == "AAPL"
-        # For negative quantity, the flip makes it positive (double negative)
-        assert flipped.quantity == -(Decimal("-5") * Decimal("150.25"))
+        # Net USD received after $9.95 fee: -(-5 * 150.25 + 9.95) = 741.30
+        assert flipped.quantity == -sell_trx.cost
         assert flipped.price == Decimal("1") / Decimal("150.25")
+        assert abs(flipped.cost - Decimal("5")) < Decimal("1e-20")
+
+        buy_trx = Transaction(
+            date="2023-01-15",
+            description="Buy AAPL",
+            base_currency="AAPL",
+            quote_currency="USD",
+            quantity=Decimal("10"),
+            price=Decimal("150"),
+            fees=Decimal("10"),
+            quote_to_reporting_rate=Decimal("1.25"),
+        )
+        flipped_buy = buy_trx.flip()
+        assert flipped_buy.quantity == Decimal("-1510")
+        assert abs(flipped_buy.cost - Decimal("-10")) < Decimal("1e-20")
+
+    def test_transaction_zero_guards(self):
+        """Test zero quantity/price raises ValueError instead of ZeroDivisionError."""
+        zero_qty = Transaction(
+            date="2023-01-15",
+            description="Zero qty",
+            base_currency="AAPL",
+            quote_currency="USD",
+            quantity=Decimal("0"),
+            price=Decimal("150"),
+        )
+        with pytest.raises(ValueError, match="quantity"):
+            zero_qty.with_effective_price()
+
+        zero_price = Transaction(
+            date="2023-01-15",
+            description="Zero price",
+            base_currency="AAPL",
+            quote_currency="USD",
+            quantity=Decimal("10"),
+            price=Decimal("0"),
+            quote_to_reporting_rate=Decimal("1.25"),
+        )
+        with pytest.raises(ValueError, match="price"):
+            zero_price.flip()
 
     def test_with_effective_price(self):
         """Test converting fees into effective price."""
@@ -71,6 +111,32 @@ class TestAsset:
         assert asset.asset == "AAPL"
         assert asset.quantity == Decimal("10")
         assert asset.acb == Decimal("155.25")
+
+    def test_asset_acquire_dispose_and_cost_base(self):
+        """Test Asset domain methods for ACB updates, disposal validation, and cost base adjustments."""
+        asset = Asset(date="2023-01-01", asset="AAPL")
+        asset.acquire(Decimal("10"), Decimal("1000"), date="2023-01-15")
+        assert asset.quantity == Decimal("10")
+        assert asset.acb == Decimal("100")
+
+        asset.acquire(Decimal("10"), Decimal("1400"), date="2023-02-01")
+        assert asset.quantity == Decimal("20")
+        assert asset.acb == Decimal("120")
+
+        asset.add_cost_base(Decimal("200"))
+        assert asset.acb == Decimal("130")
+
+        asset.dispose(Decimal("20"), date="2023-03-01")
+        assert asset.quantity == Decimal("0")
+
+        with pytest.raises(ValueError, match="Insufficient"):
+            asset.dispose(Decimal("1"), date="2023-03-02")
+
+    def test_holdings_rejects_negative_quantity(self):
+        """Holdings.add validates assets and rejects negative quantities."""
+        holdings = Holdings()
+        with pytest.raises(ValueError, match="negative"):
+            holdings.add(Asset(date="2023-01-01", asset="AAPL", quantity=Decimal("-1")))
 
 
 class TestHoldings:
@@ -151,20 +217,24 @@ class TestProcessing:
             fees=Decimal("0"),
         )
 
-        gain = process_transaction(
+        gain, _ = process_transaction(
             trx=trx, holdings=sample_holdings, exchange=exchange, reporting_currency="CAD"
         )
 
         # Check holdings were updated
         apple_holding = sample_holdings.get("AAPL")
         assert apple_holding.quantity == Decimal("10")
+        assert apple_holding.acb == Decimal("150") * Decimal("1.25")
 
         # Check USD was deducted
         usd_holding = sample_holdings.get("USD")
         assert usd_holding.quantity == Decimal("10000") - (Decimal("10") * Decimal("150"))
 
-        # Should be no capital gain for a buy
-        assert gain is None
+        # Spending USD with ACB 1.00 at FX 1.25 triggers an FX gain of 1500 * 0.25 = 375 CAD
+        assert gain is not None
+        assert gain["Asset"] == "USD"
+        assert gain["Is FX"] is True
+        assert gain["Capital Gain"] == Decimal("375")
 
     def test_process_transactions(self, exchange):
         """Test processing multiple transactions."""
@@ -206,7 +276,7 @@ class TestProcessing:
                 price=Decimal("160"),
                 fees=Decimal("0"),
             ),
-            # Critical: Sell USD directly to CAD (this creates a capital gain in reporting currency)
+            # Sell USD directly to CAD
             Transaction(
                 date="2023-03-15",
                 description="Sell USD to CAD",
@@ -218,7 +288,7 @@ class TestProcessing:
             ),
         ]
 
-        holdings, gains = process_transactions(
+        holdings, gains, _ = process_transactions(
             transactions=transactions,
             holdings=holdings,
             exchange=exchange,
@@ -229,21 +299,18 @@ class TestProcessing:
         aapl_holding = holdings.get("AAPL")
         assert aapl_holding.quantity == Decimal("5")
 
-        # Verify that we captured at least one capital gain
-        assert len(gains) >= 1
+        # Three dispositions: USD spent on 2023-01-15, AAPL sold on 2023-02-15, USD sold on 2023-03-15
+        assert len(gains) == 3
 
-        # Specifically, the USD to CAD transaction should create a gain
+        aapl_gain = [g for g in gains if g["Date"] == "2023-02-15"]
+        assert len(aapl_gain) == 1
+        assert aapl_gain[0]["Asset"] == "AAPL"
+        assert aapl_gain[0]["Capital Gain"] == Decimal("5") * Decimal("10") * Decimal("1.25")
+
         cad_gain = [g for g in gains if g["Date"] == "2023-03-15"]
         assert len(cad_gain) == 1
-
-        # Check final holdings
-        aapl_holding = holdings.get("AAPL")
-        assert aapl_holding.quantity == Decimal("5")
-
-        # Check gains were recorded
-        assert len(gains) == 1
-        assert gains[0]["Date"] == "2023-03-15"
-        assert gains[0]["Capital Gain"] > 0  # Should be positive gain
+        assert cad_gain[0]["Asset"] == "USD"
+        assert cad_gain[0]["Capital Gain"] > 0
 
 
 class TestReporting:

@@ -78,7 +78,11 @@ class BankofCanadaRates:
             return base_cad / quote_cad
         if base_currency == "CAD":
             return Decimal("1")
-        return self.rates.loc[date, f"FX{base_currency}CAD"]
+        ts = pd.Timestamp(date)
+        lookup_date = self.rates.index.asof(ts)
+        if pd.isna(lookup_date):
+            raise ValueError(f"No exchange rate available on or before {date}")
+        return self.rates.loc[lookup_date, f"FX{base_currency}CAD"]
 
     @cached_property
     def currencies(self):
@@ -86,3 +90,7 @@ class BankofCanadaRates:
         Returns a set of all currencies available in the fetched rates.
         """
         return {curr for col in self.rates.columns for curr in (col[2:5], col[5:8])}
+
+    def is_currency(self, symbol: str) -> bool:
+        """Return True if `symbol` is a known currency in the exchange rate table."""
+        return symbol in self.currencies

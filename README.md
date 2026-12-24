@@ -85,7 +85,7 @@ holdings.add(
 )
 
 # Process the transactions
-holdings, gains = process_transactions(
+holdings, gains, _ = process_transactions(
     transactions,
     holdings=holdings,
     reporting_currency=reporting_currency,
