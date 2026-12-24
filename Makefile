@@ -43,7 +43,7 @@ pre-commit:
 test: pre-commit
 	$(ACTIVATE_CMD) && \
 	$(PYTHON) -m pytest -v --cov=custodium --cov-report=term-missing --cov-report=xml:coverage.xml && \
-	coverage-badge -f -o coverage.svg
+	genbadge coverage -i coverage.xml -o coverage.svg
 
 build: clean
 	$(ACTIVATE_CMD) && \
