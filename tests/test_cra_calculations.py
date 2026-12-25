@@ -559,6 +559,53 @@ class TestSuperficialLoss:
         assert isclose(gains[0]["Capital Gain"], Decimal("0"))
         assert isclose(holdings.get("AAPL").acb, Decimal("100"))
 
+    @pytest.mark.parametrize(
+        "fills",
+        [
+            [Decimal("-100")],
+            [Decimal("-50"), Decimal("-50")],
+            [Decimal("-25"), Decimal("-75")],
+            [Decimal("-75"), Decimal("-25")],
+        ],
+    )
+    def test_pre_sale_acquisition_superficial_loss_invariant_to_fill_splitting(self, fills):
+        """
+        Audit v1.1.0 Bug 1:
+        - Hold 100 @ $100 (prior year).
+        - Dec 10: Buy 50 @ $100 (now 150 @ $100).
+        - Dec 17: Sell 100 @ $90 split into arbitrary fills (100, 50+50, 25+75, 75+25).
+        All splits must recognize -$500 loss, deny $500 superficial loss, and leave 50 @ $110 ACB.
+        """
+        holdings = Holdings()
+        holdings.add(
+            Asset(date="2023-01-01", asset="CAD", quantity=Decimal("20000"), acb=Decimal("1"))
+        )
+        holdings.add(
+            Asset(date="2023-01-01", asset="AAPL", quantity=Decimal("100"), acb=Decimal("100"))
+        )
+        exchange = MockExchange()
+
+        transactions = [
+            Transaction("2023-12-10", "Buy 50", "AAPL", "CAD", Decimal("50"), Decimal("100")),
+            *[
+                Transaction("2023-12-17", f"Fill {i}", "AAPL", "CAD", qty, Decimal("90"))
+                for i, qty in enumerate(fills, start=1)
+            ],
+        ]
+
+        holdings, gains, _ = process_transactions(
+            transactions=transactions,
+            holdings=holdings,
+            exchange=exchange,
+            reporting_currency="CAD",
+        )
+
+        assert isclose(sum(g["Superficial Loss"] for g in gains), Decimal("500"))
+        assert isclose(sum(g["Capital Gain"] for g in gains), Decimal("-500"))
+        aapl = holdings.get("AAPL")
+        assert aapl.quantity == Decimal("50")
+        assert isclose(aapl.acb, Decimal("110"))
+
 
 class TestAuditRegressions:
     def test_sell_cad_for_usd_uses_actual_cad_spent(self):
@@ -679,6 +726,68 @@ class TestAuditRegressions:
         )
         with pytest.raises(ValueError, match="must be 1"):
             process_transaction(trx, holdings=holdings, exchange=exchange, reporting_currency="CAD")
+
+    @pytest.mark.parametrize("desc", ["Investment purchase", "Buy Harvest ETF"])
+    def test_vest_detection_does_not_match_investment_or_harvest(self, desc):
+        """Audit v1.1.0 Bug 2: Substring 'vest' in 'Investment' or 'Harvest' must NOT trigger vesting."""
+        exchange = MockExchange(default_usd_cad=Decimal("1.40"))
+        h = Holdings()
+        h.add(Asset(date="2023-01-01", asset="USD", quantity=Decimal("1000"), acb=Decimal("1.15")))
+
+        gain, _ = process_transaction(
+            Transaction("2023-03-01", desc, "AAPL", "USD", Decimal("10"), Decimal("100")),
+            holdings=h,
+            exchange=exchange,
+            reporting_currency="CAD",
+        )
+        # Must deduct 1,000 USD and record $250 FX gain (1000 * (1.40 - 1.15))
+        assert h.get("USD").quantity == Decimal("0")
+        assert gain is not None
+        assert isclose(gain["Capital Gain"], Decimal("250"))
+
+    def test_explicit_transaction_type_vest_overrides_description(self):
+        """Explicit transaction_type='VEST' works even without 'Vest' in description."""
+        exchange = MockExchange(default_usd_cad=Decimal("1.40"))
+        h = Holdings()
+        h.add(Asset(date="2023-01-01", asset="USD", quantity=Decimal("1000"), acb=Decimal("1.15")))
+
+        gain, _ = process_transaction(
+            Transaction(
+                "2023-03-01",
+                "Q1 equity grant",
+                "AAPL",
+                "USD",
+                Decimal("10"),
+                Decimal("100"),
+                transaction_type="VEST",
+            ),
+            holdings=h,
+            exchange=exchange,
+            reporting_currency="CAD",
+        )
+        assert gain is None
+        assert h.get("USD").quantity == Decimal("1000")
+        assert isclose(h.get("AAPL").acb, Decimal("140"))
+
+    def test_load_transactions_raises_on_missing_price_or_quantity(self, tmp_path):
+        """Audit v1.1.0 Bug 3: Empty price or quantity in CSV must raise ValueError, not default to 0."""
+        from custodium.processing import load_transactions
+
+        missing_price = tmp_path / "missing_price.csv"
+        missing_price.write_text(
+            "Date,Description,Base Currency,Quote Currency,Quantity,Price,Fees,Note\n"
+            "2023-01-15,Sell AAPL,AAPL,CAD,-100,,0,\n"
+        )
+        with pytest.raises(ValueError, match="price"):
+            load_transactions(missing_price)
+
+        missing_qty = tmp_path / "missing_qty.csv"
+        missing_qty.write_text(
+            "Date,Description,Base Currency,Quote Currency,Quantity,Price,Fees,Note\n"
+            "2023-01-15,Sell AAPL,AAPL,CAD,,100,0,\n"
+        )
+        with pytest.raises(ValueError, match="quantity"):
+            load_transactions(missing_qty)
 
 
 class TestReportingAndExchangeEdgeCases:

@@ -16,20 +16,21 @@ Holdings:
 """
 
 import copy
+import re
 from dataclasses import asdict, dataclass
 from decimal import Decimal
-from typing import List, Tuple
+from typing import ClassVar, List, Optional, Tuple
 
 import pandas as pd
 from sortedcontainers import SortedDict
 
 from custodium.utils import isclose
 
-ZERO_TOLERANCE = Decimal("1e-12")
-
 
 @dataclass
 class Transaction:
+    _VEST_WORD_RE: ClassVar[re.Pattern] = re.compile(r"\bvest(?:ed|ing)?\b", re.IGNORECASE)
+
     date: str
     description: str
     base_currency: str
@@ -37,12 +38,22 @@ class Transaction:
     quantity: Decimal
     price: Decimal
     fees: Decimal = Decimal("0")
-    quote_to_reporting_rate: Decimal = None
+    quote_to_reporting_rate: Optional[Decimal] = None
     note: str = ""
+    transaction_type: Optional[str] = None
 
     def __post_init__(self):
         if self.base_currency == self.quote_currency:
             raise ValueError("Base and quote currencies cannot be the same")
+
+    @property
+    def is_vest(self) -> bool:
+        """Return True if this transaction represents an equity vesting acquisition."""
+        if self.quantity <= 0:
+            return False
+        if self.transaction_type is not None:
+            return self.transaction_type.strip().upper() == "VEST"
+        return bool(self._VEST_WORD_RE.search(self.description))
 
     @property
     def action(self) -> str:
@@ -160,6 +171,8 @@ class Asset:
         per unit of acquisition adjusted for any sales, dividends, or other capital adjustments.
     """
 
+    ZERO_TOLERANCE: ClassVar[Decimal] = Decimal("1e-12")
+
     date: str
     asset: str
     quantity: Decimal = Decimal("0")
@@ -192,7 +205,7 @@ class Asset:
                 f"required {quantity}, available {self.quantity}"
             )
         self.quantity -= quantity
-        if isclose(self.quantity, Decimal("0"), abs_tol=ZERO_TOLERANCE):
+        if isclose(self.quantity, Decimal("0"), abs_tol=self.ZERO_TOLERANCE):
             self.quantity = Decimal("0")
         self.date = date
 
@@ -321,5 +334,7 @@ class Holdings:
         asset : Asset
             The asset record to validate.
         """
-        if asset.quantity < 0 and not isclose(asset.quantity, Decimal("0"), abs_tol=ZERO_TOLERANCE):
+        if asset.quantity < 0 and not isclose(
+            asset.quantity, Decimal("0"), abs_tol=Asset.ZERO_TOLERANCE
+        ):
             raise ValueError(f"Quantity cannot be negative. Asset: {asset}")

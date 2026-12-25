@@ -4,14 +4,12 @@ Functions and processor classes for executing transactions and tracking Canadian
 
 import datetime as dt
 from decimal import Decimal
-from typing import Dict, List, Optional, Tuple
+from typing import ClassVar, Dict, List, Optional, Tuple
 
 import pandas as pd
 
 from custodium.exchange import BankofCanadaRates
 from custodium.portfolio import Asset, Holdings, Transaction
-
-FALLBACK_CURRENCIES = frozenset({"CAD", "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD"})
 
 
 class SuperficialLossTracker:
@@ -39,26 +37,35 @@ class SuperficialLossTracker:
             holding.add_cost_base(denied)
             holdings.update(holding)
 
-    def process_loss(self, idx: int, trx: Transaction, gain: dict, holdings: Holdings) -> None:
-        """Deny the superficial portion of a loss and attribute it to substituted acquisitions."""
-        asset = gain["Asset"]
-        sale_date = self.dates[idx]
+    def process_daily_losses(
+        self,
+        last_idx_of_day: int,
+        date_str: str,
+        asset: str,
+        loss_gains: List[dict],
+        holdings: Holdings,
+    ) -> None:
+        """
+        Evaluate superficial losses for all same-day loss fills of `asset` together so
+        order splitting cannot alter the recognized loss or remaining ACB.
+        """
+        sale_date = self.dates[last_idx_of_day]
         window_start = sale_date - dt.timedelta(days=30)
         window_end = sale_date + dt.timedelta(days=30)
 
-        current_holding = holdings.get(asset, trx.date)
+        current_holding = holdings.get(asset, date_str)
         pre_capacity = current_holding.quantity if current_holding is not None else Decimal("0")
 
         pre_acqs = [
             i
-            for i in range(idx)
+            for i in range(last_idx_of_day + 1)
             if self.transactions[i].base_currency == asset
             and self.remaining_acq_qty.get(i, Decimal("0")) > 0
             and self.dates[i] >= window_start
         ]
         post_acqs = [
             i
-            for i in range(idx + 1, len(self.transactions))
+            for i in range(last_idx_of_day + 1, len(self.transactions))
             if self.transactions[i].base_currency == asset
             and self.remaining_acq_qty.get(i, Decimal("0")) > 0
             and self.dates[i] <= window_end
@@ -72,22 +79,26 @@ class SuperficialLossTracker:
         if available_acquired <= 0:
             return
 
-        ending_balance = self._ending_balance(idx, asset, window_end, current_holding)
+        ending_balance = self._ending_balance(last_idx_of_day, asset, window_end, current_holding)
         if ending_balance <= 0:
             return
 
-        qty_sold = gain["Quantity"]
-        affected = min(qty_sold, available_acquired, ending_balance)
-        denied_loss = abs(gain["Capital Gain"]) * affected / qty_sold
-        gain["Superficial Loss"] = denied_loss
-        gain["Capital Gain"] += denied_loss
+        total_qty_sold = sum((g["Quantity"] for g in loss_gains), Decimal("0"))
+        total_raw_loss = sum((abs(g["Capital Gain"]) for g in loss_gains), Decimal("0"))
+        affected = min(total_qty_sold, available_acquired, ending_balance)
+        total_denied = total_raw_loss * affected / total_qty_sold
+
+        for g in loss_gains:
+            fill_denied = total_denied * abs(g["Capital Gain"]) / total_raw_loss
+            g["Superficial Loss"] = fill_denied
+            g["Capital Gain"] += fill_denied
 
         self._allocate_denied_loss(
             pre_acqs=pre_acqs,
             post_acqs=post_acqs,
             pre_capacity=pre_capacity,
             affected=affected,
-            denied_loss=denied_loss,
+            denied_loss=total_denied,
             current_holding=current_holding,
             holdings=holdings,
         )
@@ -154,6 +165,10 @@ class TransactionProcessor:
     and 30-day superficial losses (ITA s. 261(2), s. 40(1)(a), s. 47(1), s. 54).
     """
 
+    FALLBACK_CURRENCIES: ClassVar[frozenset] = frozenset(
+        {"CAD", "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD"}
+    )
+
     def __init__(
         self,
         holdings: Holdings,
@@ -170,7 +185,7 @@ class TransactionProcessor:
         """Process a single transaction and return `(gain_record_or_None, trx)`."""
         rate = self._resolve_rate(trx)
 
-        if "vest" in trx.description.lower() and trx.quantity > 0:
+        if trx.is_vest:
             self._process_vest(trx, rate)
             return None, trx
 
@@ -194,6 +209,7 @@ class TransactionProcessor:
         ordered = sorted(transactions, key=lambda x: x.date)
         self._ensure_reporting_currency_holding(ordered[0].date)
         tracker = SuperficialLossTracker(ordered) if self.apply_superficial_loss else None
+        daily_losses: Dict[str, List[dict]] = {}
 
         for idx, trx in enumerate(ordered):
             gain, processed_trx = self.process_one(trx)
@@ -203,7 +219,17 @@ class TransactionProcessor:
                 if trx.quantity > 0:
                     tracker.apply_deferred_acb(idx, trx, self.holdings)
                 if gain is not None and not gain["Is FX"] and gain["Capital Gain"] < 0:
-                    tracker.process_loss(idx, trx, gain, self.holdings)
+                    daily_losses.setdefault(gain["Asset"], []).append(gain)
+
+                is_end_of_day = (
+                    idx == len(ordered) - 1 or ordered[idx + 1].date[:10] != trx.date[:10]
+                )
+                if is_end_of_day and daily_losses:
+                    for asset, loss_gains in daily_losses.items():
+                        tracker.process_daily_losses(
+                            idx, trx.date, asset, loss_gains, self.holdings
+                        )
+                    daily_losses.clear()
 
             if gain is not None:
                 gains.append(gain)
@@ -218,7 +244,7 @@ class TransactionProcessor:
         currencies = getattr(self.exchange, "currencies", None)
         if currencies is not None:
             return symbol in currencies
-        return symbol in FALLBACK_CURRENCIES
+        return symbol in self.FALLBACK_CURRENCIES
 
     def _resolve_rate(self, trx: Transaction) -> Decimal:
         if trx.quote_currency == self.reporting_currency:
@@ -401,22 +427,33 @@ def process_transactions(
 
 def load_transactions(file_path) -> Tuple[List[Transaction], pd.DataFrame]:
     """Load transactions from a CSV file into a list of `Transaction` objects and a DataFrame."""
-    decimal_columns = ["quantity", "price", "fees"]
     trxs_log = pd.read_csv(file_path, dtype=str, keep_default_na=False)
     trxs_log.columns = [col.lower().replace(" ", "_") for col in trxs_log.columns]
-    trxs_log = trxs_log[trxs_log.apply(lambda r: any(str(v).strip() != "" for v in r), axis=1)]
+    non_empty = trxs_log.apply(lambda col: col.str.strip().ne("")).any(axis=1)
+    trxs_log = trxs_log[non_empty].copy()
     trxs_log.index.name = "id"
     trxs_log = trxs_log.sort_values(["date", "id"])
 
-    for col in decimal_columns:
-        trxs_log[col] = trxs_log[col].apply(
-            lambda x: Decimal(x.replace(",", "").strip()) if str(x).strip() else Decimal("0")
+    def parse_decimal(value: str) -> Decimal:
+        return Decimal(value.replace(",", "").strip())
+
+    for col in ("quantity", "price"):
+        if trxs_log[col].str.strip().eq("").any():
+            raise ValueError(f"Missing required '{col}' value in transactions CSV")
+        trxs_log[col] = trxs_log[col].map(parse_decimal)
+
+    if "fees" in trxs_log.columns:
+        trxs_log["fees"] = trxs_log["fees"].map(
+            lambda x: parse_decimal(x) if x.strip() else Decimal("0")
         )
 
     if "quote_to_reporting_rate" in trxs_log.columns:
-        trxs_log["quote_to_reporting_rate"] = trxs_log["quote_to_reporting_rate"].apply(
-            lambda x: Decimal(x.replace(",", "").strip()) if str(x).strip() else None
+        trxs_log["quote_to_reporting_rate"] = trxs_log["quote_to_reporting_rate"].map(
+            lambda x: parse_decimal(x) if x.strip() else None
         )
+
+    if "transaction_type" in trxs_log.columns:
+        trxs_log["transaction_type"] = trxs_log["transaction_type"].map(lambda x: x.strip() or None)
 
     trxs = trxs_log.apply(lambda r: Transaction(**r), axis=1).tolist()
     return trxs, trxs_log
